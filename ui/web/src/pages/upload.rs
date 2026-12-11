@@ -25,7 +25,7 @@ pub fn render_with_initial(initial_tag_pairs: &[(String, String)]) -> Markup {
                     form id="upload-form"
                         class="upload-form"
                         enctype="multipart/form-data"
-                        data-signals="{ dragging: false, uploading: false, errored: false, totalFiles: 0, processedCount: 0, relationshipquery: '' }"
+                        data-signals="{ dragging: false, uploading: false, errored: false, totalFiles: 0, processedCount: 0, relationshipquery: '', selectedrelationship: '', tagquery: '' }"
                         data-on:datastar-fetch="
                             if (evt.detail.type === 'started') {
                                 $errored = false;
@@ -241,7 +241,11 @@ pub fn relationship_suggestions(prefix: &str, relationships: &[String]) -> Marku
                                 type="button"
                                 class="relationship-option"
                                 data-relationship=(relationship)
-                                data-on:click="@get('/upload/relationship?name='+encodeURIComponent(el.dataset.relationship))" {
+                                data-on:click="
+                                    $selectedrelationship = el.dataset.relationship;
+                                    $tagquery = '';
+                                    @get('/upload/relationship?name='+encodeURIComponent(el.dataset.relationship))
+                                " {
                                 span { (relationship) }
                                 span class="relationship-option-arrow" aria-hidden="true" { "↗" }
                             }
@@ -253,13 +257,43 @@ pub fn relationship_suggestions(prefix: &str, relationships: &[String]) -> Marku
     }
 }
 
-pub fn relationship_tags(relationship: &str, tags: &[Tag]) -> Markup {
+/// Tags of a selected relationship, with a livesearch bar that filters them
+/// server-side. The filter input lives in the stable `#upload-relationship-details`
+/// container; only `#upload-tag-results` is patched while filtering, so the
+/// input keeps focus between keystrokes. `filter` is the current tag-filter
+/// query (empty = show all); it is re-rendered whenever the whole picker is
+/// replaced, with its value kept by the bound signal.
+pub fn relationship_tags(relationship: &str, tags: &[Tag], filter: &str) -> Markup {
     html! {
-        div id="upload-relationship-details" class="upload-relationship-details" aria-live="polite" {
+        div id="upload-relationship-details" class="upload-relationship-details" {
+            label for="upload-tag-filter" class="explore-search-label" {
+                "FILTER TAGS IN " (relationship)
+            }
+            input
+                id="upload-tag-filter"
+                class="upload-tag-filter"
+                type="search"
+                placeholder="Filter tags…"
+                autocomplete="off"
+                aria-controls="upload-tag-results"
+                data-bind:tagquery=""
+                data-on:input="@get('/upload/tag-filter?relationship='+encodeURIComponent($selectedrelationship)+'&prefix='+encodeURIComponent($tagquery))";
+            (relationship_tag_results(relationship, tags, filter))
+        }
+    }
+}
+
+/// The patchable tag-results region of the upload tag picker.
+pub fn relationship_tag_results(relationship: &str, tags: &[Tag], filter: &str) -> Markup {
+    html! {
+        div id="upload-tag-results" class="upload-relationship-results" role="status" aria-live="polite" {
             @if tags.is_empty() {
-                p class="explore-hint" { "This relationship has no tags yet. Create a relationship/tag pair below." }
+                @if filter.trim().is_empty() {
+                    p class="explore-hint" { "This relationship has no tags yet. Create a relationship/tag pair below." }
+                } @else {
+                    p class="explore-hint" { "No tags match “" (filter.trim()) "”." }
+                }
             } @else {
-                p class="media-control-label" { "TAGS IN " (relationship) }
                 div class="upload-relationship-tag-list" {
                     @for tag in tags {
                         button

@@ -147,6 +147,83 @@ test('selects and creates upload tag pairs, applies them to every file, and clea
   await expect(page.getByRole('link', { name: 'birthday' })).toBeVisible();
 });
 
+test('filters relationship tags with the livesearch bar after selecting a category', async ({
+  page,
+}) => {
+  const issues = collectConsoleIssues(page);
+
+  // Persist two relationships with tags so the picker can find them later.
+  // (Uploading with selected pairs attaches them *instead of* the default
+  // "to do"/"needs tags" pair, so the test must not rely on that default.)
+  const seeds: Array<[string, string]> = [
+    ['filtercat', 'apple'],
+    ['filtercat', 'banana'],
+    ['othercat', 'cherry'],
+  ];
+  for (const [relationship, tag] of seeds) {
+    await page.getByLabel('Relationship', { exact: true }).fill(relationship);
+    await page.getByLabel('Tag', { exact: true }).fill(tag);
+    await page.getByRole('button', { name: 'Add pair' }).click();
+  }
+  const seed = scratchFile('filter-seed.txt', `filter seed ${randomBytes(8).toString('hex')}`);
+  await page.locator('#file-input').setInputFiles(seed);
+  await expect(page.locator('#upload-status')).toContainText('Upload complete');
+  await page.getByRole('button', { name: 'Clear uploaded list' }).click();
+  await expect(page.locator('.processed-card')).toHaveCount(0);
+
+  // Select the category (relationship) — the tag list and filter bar appear.
+  // Scoped to the suggestions list: the seeded chips' remove buttons also
+  // contain "filtercat" in their accessible names.
+  await page
+    .getByRole('searchbox', { name: 'FIND AN EXISTING RELATIONSHIP' })
+    .fill('filtercat');
+  await page
+    .locator('#upload-relationship-suggestions')
+    .getByRole('button', { name: 'filtercat' })
+    .click();
+
+  const tagFilter = page.getByRole('searchbox', { name: 'FILTER TAGS IN filtercat' });
+  await expect(tagFilter).toBeVisible();
+  const tagCards = page.locator('.upload-relationship-tag-list button');
+  await expect(tagCards.filter({ hasText: 'apple' })).toBeVisible();
+  await expect(tagCards.filter({ hasText: 'banana' })).toBeVisible();
+
+  // Typing narrows the list server-side.
+  await tagFilter.fill('app');
+  await expect(tagCards.filter({ hasText: 'apple' })).toBeVisible();
+  await expect(tagCards.filter({ hasText: 'banana' })).toHaveCount(0);
+
+  // A filter that matches nothing shows the empty-state hint.
+  await tagFilter.fill('zzz');
+  await expect(page.locator('#upload-relationship-details')).toContainText('No tags match');
+  await expect(tagCards).toHaveCount(0);
+
+  // Clearing the filter restores the full list.
+  await tagFilter.fill('');
+  await expect(tagCards.filter({ hasText: 'apple' })).toBeVisible();
+  await expect(tagCards.filter({ hasText: 'banana' })).toBeVisible();
+
+  // Selecting another relationship resets the filter for the new tag list.
+  await tagFilter.fill('ban');
+  await expect(tagCards.filter({ hasText: 'banana' })).toBeVisible();
+  await page
+    .getByRole('searchbox', { name: 'FIND AN EXISTING RELATIONSHIP' })
+    .fill('other');
+  await page
+    .locator('#upload-relationship-suggestions')
+    .getByRole('button', { name: 'othercat' })
+    .click();
+  // The label now names the new relationship; the bound signal was reset.
+  await expect(
+    page.getByRole('searchbox', { name: 'FILTER TAGS IN othercat' }),
+  ).toHaveValue('');
+  await expect(
+    page.locator('.upload-relationship-tag-list button', { hasText: 'cherry' }),
+  ).toBeVisible();
+
+  expect(issues).toEqual([]);
+});
+
 test('duplicate content is marked as a duplicate, not an error', async ({ page }) => {
   const file = scratchFile('dup.txt', `duplicate test ${randomBytes(8).toString('hex')}`);
 

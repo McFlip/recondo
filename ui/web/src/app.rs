@@ -120,6 +120,7 @@ pub fn router(state: AppState) -> Router {
             get(search_upload_relationships),
         )
         .route("/upload/relationship", get(show_upload_relationship))
+        .route("/upload/tag-filter", get(filter_upload_tags))
         .route("/upload.js", get(upload_script))
         .route("/media.js", get(media_script))
         .route("/demo/{filter}", get(filter_demo))
@@ -618,7 +619,7 @@ async fn show_upload_relationship(
         })
         .await
         {
-            Ok(Ok(tags)) => upload::relationship_tags(&relationship, &tags),
+            Ok(Ok(tags)) => upload::relationship_tags(&relationship, &tags, ""),
             Ok(Err(error)) => {
                 eprintln!("Error loading upload tags for relationship {relationship:?}: {error}");
                 upload::relationship_tags_error(&format!(
@@ -632,6 +633,66 @@ async fn show_upload_relationship(
         }
     };
     patch_response("#upload-relationship-details", markup)
+}
+
+/// Livesearch inside the upload tag picker: narrows the tags of the selected
+/// relationship by case-insensitive substring of the normalized tag name.
+/// An empty/whitespace filter shows all tags of the relationship. Only the
+/// `#upload-tag-results` region is patched, so the filter input keeps focus.
+async fn filter_upload_tags(
+    State(state): State<AppState>,
+    Query(params): Query<std::collections::HashMap<String, String>>,
+) -> Sse<impl tokio_stream::Stream<Item = Result<axum::response::sse::Event, Infallible>>> {
+    let relationship = params.get("relationship").cloned().unwrap_or_default();
+    let prefix = params.get("prefix").cloned().unwrap_or_default();
+    if normalize_relationship(&relationship).is_empty() {
+        return patch_response(
+            "#upload-relationship-details",
+            upload::relationship_tags_error("Choose a relationship to see its tags."),
+        );
+    }
+
+    let query_relationship = relationship.clone();
+    let repo = state.repo;
+    let (selector, markup) = match tokio::task::spawn_blocking(move || {
+        get_tags_by_relationship(&query_relationship, repo.as_ref())
+            .map(|tags| tags.unwrap_or_default())
+            .map_err(|error| error.to_string())
+    })
+    .await
+    {
+        Ok(Ok(tags)) => {
+            // Tag names are stored normalized (trimmed, lowercase NFC), so
+            // comparing against a trimmed lowercased needle is enough.
+            let needle = prefix.trim().to_lowercase();
+            let filtered = if needle.is_empty() {
+                tags
+            } else {
+                tags.into_iter()
+                    .filter(|tag| tag.name().to_lowercase().contains(&needle))
+                    .collect::<Vec<_>>()
+            };
+            (
+                "#upload-tag-results",
+                upload::relationship_tag_results(&relationship, &filtered, &prefix),
+            )
+        }
+        Ok(Err(error)) => {
+            eprintln!("Error loading filtered upload tags for {relationship:?}: {error}");
+            (
+                "#upload-relationship-details",
+                upload::relationship_tags_error(&format!("Could not load relationship tags: {error}")),
+            )
+        }
+        Err(error) => {
+            eprintln!("Upload tag filter lookup task failed for {relationship:?}: {error}");
+            (
+                "#upload-relationship-details",
+                upload::relationship_tags_error(&format!("Relationship tag lookup failed: {error}")),
+            )
+        }
+    };
+    patch_response(selector, markup)
 }
 
 async fn explore_page() -> maud::Markup {
@@ -3178,6 +3239,59 @@ mod tests {
         assert!(relationship_html.contains("needs tags"));
         assert!(relationship_html.contains("window.addUploadTagPair"));
         assert!(relationship_html.contains("data-relationship=\"to do\""));
+    }
+
+    #[tokio::test]
+    async fn upload_tag_filter_narrows_relationship_tags_by_substring() {
+        let (state, temp) = test_app_state();
+        seed_explore_relationships(&state, &temp);
+
+        let fetch = |uri: String| {
+            let state = state.clone();
+            async move {
+                let response = router(state)
+                    .oneshot(
+                        Request::builder()
+                            .uri(uri)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                String::from_utf8(body.to_vec()).unwrap()
+            }
+        };
+
+        // A substring filter keeps matching tags and drops the rest. Only the
+        // results region is patched, so the filter input keeps focus.
+        let filtered = fetch("/upload/tag-filter?relationship=to%20do&prefix=field".to_string()).await;
+        assert!(filtered.contains("field note"));
+        assert!(!filtered.contains("needs tags"));
+        assert!(filtered.contains("id=\"upload-tag-results\""));
+        assert!(!filtered.contains("id=\"upload-tag-filter\""));
+
+        // An empty filter shows every tag of the relationship.
+        let unfiltered = fetch("/upload/tag-filter?relationship=to%20do&prefix=".to_string()).await;
+        assert!(unfiltered.contains("field note"));
+        assert!(unfiltered.contains("needs tags"));
+
+        // A filter matching nothing renders the empty-state hint.
+        let no_match = fetch("/upload/tag-filter?relationship=to%20do&prefix=zzz".to_string()).await;
+        assert!(no_match.contains("No tags match"));
+        assert!(!no_match.contains("field note"));
+
+        // Without a relationship the picker shows its guidance error.
+        let missing = fetch("/upload/tag-filter?prefix=x".to_string()).await;
+        assert!(missing.contains("Choose a relationship to see its tags."));
+
+        // Selecting a relationship renders the picker with the filter input
+        // bound to the tag-filter signals.
+        let picker = fetch("/upload/relationship?name=to%20do".to_string()).await;
+        assert!(picker.contains("id=\"upload-tag-filter\""));
+        assert!(picker.contains("data-bind:tagquery"));
+        assert!(picker.contains("$selectedrelationship"));
+        assert!(picker.contains("id=\"upload-tag-results\""));
     }
 
     #[tokio::test]
